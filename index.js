@@ -221,7 +221,10 @@ export async function apply(ctx) {
       const fiber = agent.ctx.inject(['systemPrompt'], scope => {
         scope.systemPrompt.section({
           name: 'session-capabilities:no-tools',
-          order: 1000,
+          // After every built-in section (the fixed table ends at 10200) and
+          // after the conversation system-prompt plugin's append section
+          // (20000), so "no tools" is the last instruction the model reads.
+          order: 30000,
           text: () => (noTools.get(agent) === true ? NO_TOOLS_PROMPT : ''),
         })
       })
