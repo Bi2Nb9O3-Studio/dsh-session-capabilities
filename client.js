@@ -128,7 +128,10 @@ window.__ModuleLoader__.load({
       loading: '正在读取…',
       emptyTools: '还没有读到工具清单。发送一条消息后再打开本面板。',
       emptySkills: '本会话没有可切换的技能。',
-      hint: '关闭的项从下一步生效，并随本会话保存。',
+      hint: '开关会自动应用，并从下一步生效；选择随本会话保存。',
+      applying: '应用中…',
+      pendingApply: '更改将自动应用',
+      applied: '已应用',
       dismissed: '已忽略',
       crashed: '能力面板出错',
       'error.session': '会话尚未就绪，请稍后再试。',
@@ -154,7 +157,10 @@ window.__ModuleLoader__.load({
       loading: 'Loading…',
       emptyTools: 'No tool catalog yet. Send one message, then open this panel again.',
       emptySkills: 'This session offers no switchable skills.',
-      hint: 'Changes apply from the next step and stay with this conversation.',
+      hint: 'Switches apply automatically from the next step and stay with this conversation.',
+      applying: 'Applying…',
+      pendingApply: 'Applying changes…',
+      applied: 'Applied',
       dismissed: 'Dismissed',
       crashed: 'Capabilities panel failed',
       'error.session': 'The session is not ready yet.',
@@ -185,6 +191,7 @@ window.__ModuleLoader__.load({
 .dshcap-row-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dshcap-row-hint{font-size:11px;line-height:1.45;color:var(--dsw-alias-label-tertiary,#777);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dshcap-hint{margin-top:10px;font-size:12px;line-height:1.5;color:var(--dsw-alias-label-tertiary,#777)}
+.dshcap-status{font-size:12px;line-height:1.4;color:var(--dsw-alias-label-tertiary,#777);white-space:nowrap}
 .dshcap-error{margin:0 16px 8px;padding:8px 10px;border-radius:var(--dsw-radius-sm,6px);background:var(--dsw-alias-interactive-bg-hover-danger,rgba(236,19,19,.08));color:var(--dsw-alias-label-primary,#111);font-size:12px;display:flex;gap:8px;align-items:flex-start}
 .dshcap-error span{flex:1;white-space:pre-wrap}
 .dshcap-foot{display:flex;align-items:center;gap:8px;padding:10px 16px 14px;border-top:1px solid var(--dsw-alias-border-l2,rgba(0,0,0,.08))}
@@ -318,13 +325,16 @@ window.__ModuleLoader__.load({
           const [skillsLoading, setSkillsLoading] = React.useState(false)
           const [skillItems, setSkillItems] = React.useState([])
           const [error, setError] = React.useState(null)
-          const [busy, setBusy] = React.useState(false)
           const [query, setQuery] = React.useState('')
           const [confirmReset, setConfirmReset] = React.useState(false)
           const [draftTools, setDraftTools] = React.useState(() => new Set(projection?.disabled ?? []))
           const [draftSkills, setDraftSkills] = React.useState(() => new Set(projection?.skills ?? []))
+          const [appliedTools, setAppliedTools] = React.useState(() => new Set(projection?.disabled ?? []))
+          const [appliedSkills, setAppliedSkills] = React.useState(() => new Set(projection?.skills ?? []))
+          const [sending, setSending] = React.useState(false)
+          const sendSeq = React.useRef(0)
+          const sendRef = React.useRef(null)
           const closeRef = React.useRef(onClose)
-          closeRef.current = onClose
 
           // The catalog handshake: before any request the projection has no tool
           // names, so ask the host once. Its `tools:` answer is recorded in
@@ -417,7 +427,69 @@ window.__ModuleLoader__.load({
             return () => window.removeEventListener('keydown', onKey)
           }, [])
 
-          const close = () => onClose()
+          const sameSet = (left, right) => left.size === right.size && [...left].every(name => right.has(name))
+          const dirty = !sameSet(draftTools, appliedTools) || !sameSet(draftSkills, appliedSkills)
+
+          const sendSelection = async (toolsSet, skillsSet) => {
+            const live = sessionId === undefined
+              ? undefined
+              : sessions.binding(sessionId)?.session
+            if (live === undefined) {
+              setError(t('error.session'))
+              return false
+            }
+            const seq = ++sendSeq.current
+            setSending(true)
+            setError(null)
+            try {
+              const line = `/capabilities set tools=${[...toolsSet].sort().join(',')} skills=${[...skillsSet].sort().join(',')}`
+              const result = await live.command(line)
+              if (seq !== sendSeq.current) return false
+              if (!result.ok) {
+                setError(t('error.apply') + result.error.message)
+                return false
+              }
+              if (!result.value.matched) {
+                setError(t('error.command'))
+                return false
+              }
+              setAppliedTools(new Set(toolsSet))
+              setAppliedSkills(new Set(skillsSet))
+              return true
+            } catch (cause) {
+              if (seq === sendSeq.current) setError(t('error.apply') + String(cause))
+              return false
+            } finally {
+              if (seq === sendSeq.current) setSending(false)
+            }
+          }
+          sendRef.current = sendSelection
+
+          // Toggles apply themselves (debounced), so closing the panel never keeps
+          // a selection the host has not recorded.
+          React.useEffect(() => {
+            if (!dirty) return undefined
+            const timer = setTimeout(() => { void sendRef.current?.(draftTools, draftSkills) }, 400)
+            return () => clearTimeout(timer)
+          }, [draftTools, draftSkills, dirty])
+
+          // Mirror external changes (another tab, a command) while this panel is clean.
+          React.useEffect(() => {
+            if (dirty || sending) return
+            const nextTools = new Set(projection?.disabled ?? [])
+            const nextSkills = new Set(projection?.skills ?? [])
+            setAppliedTools(current => sameSet(current, nextTools) ? current : nextTools)
+            setAppliedSkills(current => sameSet(current, nextSkills) ? current : nextSkills)
+          }, [projection?.disabled, projection?.skills, dirty, sending])
+
+          const close = async () => {
+            if (dirty) {
+              const ok = await sendRef.current(draftTools, draftSkills)
+              if (!ok) return
+            }
+            onClose()
+          }
+          closeRef.current = () => { void close() }
 
           const tools = [...new Set([
             ...(projection?.tools ?? []),
@@ -470,38 +542,9 @@ window.__ModuleLoader__.load({
             }
           }
 
-          const applySelection = async () => {
-            const live = sessionId === undefined
-              ? undefined
-              : sessions.binding(sessionId)?.session
-            if (live === undefined) {
-              setError(t('error.session'))
-              return
-            }
-            setBusy(true)
-            setError(null)
-            try {
-              const line = `/capabilities set tools=${[...draftTools].sort().join(',')} skills=${[...draftSkills].sort().join(',')}`
-              const result = await live.command(line)
-              if (!result.ok) {
-                setError(t('error.apply') + result.error.message)
-                return
-              }
-              if (!result.value.matched) {
-                setError(t('error.command'))
-                return
-              }
-              close()
-            } catch (cause) {
-              setError(t('error.apply') + String(cause))
-            } finally {
-              setBusy(false)
-            }
-          }
-
           return h('div', {
             className: 'dshcap-overlay',
-            onMouseDown: event => { if (event.target === event.currentTarget) close() },
+            onMouseDown: event => { if (event.target === event.currentTarget) void close() },
           },
             h('div', {
               className: 'dshcap-card',
@@ -515,7 +558,7 @@ window.__ModuleLoader__.load({
                 h('button', {
                   type: 'button',
                   className: 'dshcap-x',
-                  onClick: close,
+                  onClick: () => { void close() },
                   'aria-label': t('close'),
                 }, '\u00d7'),
               ),
@@ -542,7 +585,7 @@ window.__ModuleLoader__.load({
                   h('button', {
                     type: 'button',
                     className: 'dshcap-btn',
-                    disabled: catalogLoading || busy,
+                    disabled: catalogLoading || sending,
                     onClick: () => { void refreshCatalog() },
                   }, t('refresh')),
                 ),
@@ -596,19 +639,15 @@ window.__ModuleLoader__.load({
                   },
                 }, confirmReset ? t('confirmEnableAll') : t('enableAll')),
                 h('span', { style: { flex: 1 } }),
-                h('button', { type: 'button', className: 'dshcap-btn', onClick: close }, t('cancel')),
-                h('button', {
-                  type: 'button',
-                  className: 'dshcap-primary',
-                  disabled: busy,
-                  onClick: () => { void applySelection() },
-                }, busy ? t('loading') : t('apply')),
+                h('span', { className: 'dshcap-status' },
+                  sending ? t('applying') : dirty ? t('pendingApply') : t('applied')),
+                h('button', { type: 'button', className: 'dshcap-btn', onClick: () => { void close() } }, t('close')),
               ),
             ),
           )
         }
 
-        /** Composer chip: opens the frame-wide panel for its own Session. */
+        /** Input-row chip: available in both the new-session hero and the composer. */
         function CapabilitiesDock(props) {
           const sessionId = props.sessionId
           const projection = props.useProjection('capabilities')
@@ -663,8 +702,8 @@ window.__ModuleLoader__.load({
           )
         }
 
-        ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({
-          name: 'conversation.composer.dock',
+        ctx.slots.inject('conversation.input.left', () => ctx.slots.register({
+          name: 'conversation.input.left',
           id: 'session-capabilities',
           order: 5,
           locale: NS,
