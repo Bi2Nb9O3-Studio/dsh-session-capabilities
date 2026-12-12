@@ -17,6 +17,12 @@ const PROJECTION_KEY = 'capabilities'
 const PLUGIN_LABEL = 'session-capabilities'
 const CATALOG_PREFIX = 'tools: '
 
+const NO_TOOLS_PROMPT = [
+  'No tools are available in this conversation: the user disabled all of them in the Capabilities panel.',
+  'Do not emit tool-call markup (including DSML or any special tokens), do not pretend to call a tool, and never invent a tool name.',
+  'Answer in plain text; if the task needs a tool, ask the user to enable it in the Capabilities panel first.',
+].join(' ')
+
 const USAGE = [
   '用法：',
   '  /capabilities show                         查看当前开关',
@@ -198,6 +204,32 @@ export async function apply(ctx) {
 
   /** Per-agent enforcement registrations, replaced on every re-apply. */
   const enforced = new WeakMap()
+  /** Whether each live Agent currently has zero tools, read by its prompt section. */
+  const noTools = new Map()
+  /** One agent-scoped prompt fiber per Agent, disposed with it or with this plugin. */
+  const promptFibers = new Map()
+
+  /**
+   * Register the once-per-agent prompt section that tells the model not to emit
+   * tool calls while the tool list is empty. Its text callback reads the live
+   * flag, so later toggles need no re-registration.
+   * @param agent - live Agent whose prompt receives the section.
+   */
+  function ensureNoToolsSection(agent) {
+    if (promptFibers.has(agent)) return
+    try {
+      const fiber = agent.ctx.inject(['systemPrompt'], scope => {
+        scope.systemPrompt.section({
+          name: 'session-capabilities:no-tools',
+          order: 1000,
+          text: () => (noTools.get(agent) === true ? NO_TOOLS_PROMPT : ''),
+        })
+      })
+      promptFibers.set(agent, fiber)
+    } catch {
+      // The prompt registry is optional in non-agent compositions.
+    }
+  }
 
   /**
    * Replace one agent's restrictions with the ones its recorded selection names.
@@ -244,6 +276,14 @@ export async function apply(ctx) {
       }
     }
     enforced.set(agent, disposers)
+    let remaining = []
+    try {
+      remaining = ctx.tools.definitions(agent).map(definition => definition.name)
+    } catch {
+      remaining = []
+    }
+    noTools.set(agent, remaining.length === 0)
+    ensureNoToolsSection(agent)
   }
 
   ctx.commands.register({
@@ -292,6 +332,17 @@ export async function apply(ctx) {
     enforce(agent, state)
   }, { prepend: true })
 
+  ctx.on('agent/disposed', payload => {
+    const agent = payload?.agent
+    if (agent === undefined) return
+    noTools.delete(agent)
+    const fiber = promptFibers.get(agent)
+    promptFibers.delete(agent)
+    if (fiber !== undefined) {
+      try { void fiber.dispose() } catch { /* the scope may already be disposed */ }
+    }
+  })
+
   // Agents that already exist when this plugin (re)activates — a restored
   // session, or an HMR reload that dropped the previous instance's effects —
   // receive the recorded selection too.
@@ -308,6 +359,15 @@ export async function apply(ctx) {
   } catch {
     // The agent registry is optional during early boot.
   }
+
+  // Drop every prompt fiber this instance installed when the plugin unloads.
+  ctx.effect(() => () => {
+    for (const fiber of promptFibers.values()) {
+      try { void fiber.dispose() } catch { /* the scope may already be disposed */ }
+    }
+    promptFibers.clear()
+    noTools.clear()
+  }, 'session-capabilities: prompt sections')
 
   ctx.logger?.info?.(`[${PLUGIN_LABEL}] ready`)
 }
