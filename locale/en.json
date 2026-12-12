@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Conversation capabilities",
+    "description": "Turn individual tools, skills and subagents on or off per conversation; the selection lives in that session's log and survives reopening it.",
+    "detail": "docs/DETAIL.md"
+  }
+}

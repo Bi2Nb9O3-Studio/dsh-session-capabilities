@@ -1,0 +1,6 @@
+# Session capabilities: one Host plugin owns /capabilities, the per-session
+# capability projection, and the tool restriction/skill guard it applies.
+- insert:
+    - id: session-capabilities
+      name: '@local/dsh-session-capabilities'
+      config: {}
